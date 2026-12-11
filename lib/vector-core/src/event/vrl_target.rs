@@ -30,13 +30,13 @@ const VALID_METRIC_PATHS_SET: &str =
     ".name, .namespace, .interval_ms, .timestamp, .kind, .tags, .type";
 
 const VALID_METRIC_PATHS_GET: &str = ".name, .namespace, .interval_ms, .timestamp, .kind, .tags, .type, \
-    .counter, .gauge, .set, .distribution, .aggregated_histogram, .aggregated_summary, .sketch";
+    .counter, .gauge, .set, .distribution, .aggregated_histogram, .aggregated_summary, .sketch, .native_histogram";
 
 /// The fields that hold a metric's value, one per metric type.
 ///
 /// These match the JSON encoding of metrics, which is what `vector tap` shows. Only the
 /// field for the metric's current type is present; the others read as `null`.
-const METRIC_VALUE_FIELDS: [&str; 7] = [
+const METRIC_VALUE_FIELDS: [&str; 8] = [
     "counter",
     "gauge",
     "set",
@@ -44,6 +44,7 @@ const METRIC_VALUE_FIELDS: [&str; 7] = [
     "aggregated_histogram",
     "aggregated_summary",
     "sketch",
+    "native_histogram",
 ];
 
 /// How many segments to look at in a path to a metric field other than its value.
@@ -809,6 +810,7 @@ const fn metric_value_field(value: &MetricValue) -> &'static str {
         MetricValue::AggregatedHistogram { .. } => "aggregated_histogram",
         MetricValue::AggregatedSummary { .. } => "aggregated_summary",
         MetricValue::Sketch { .. } => "sketch",
+        MetricValue::NativeHistogram(_) => "native_histogram",
     }
 }
 
@@ -892,6 +894,8 @@ fn metric_value_subfields_to_vrl_value(
     let mut map = ObjectMap::new();
     let wanted = &wanted;
     match value {
+        // Pass-through only: bucket data remains opaque to VRL in this initial implementation.
+        MetricValue::NativeHistogram(_) => {}
         MetricValue::Counter { value } | MetricValue::Gauge { value } => {
             insert_if_wanted(&mut map, wanted, "value", || {
                 metric_float_to_vrl_value(*value)
@@ -1813,6 +1817,7 @@ mod test {
             ".aggregated_histogram",
             ".aggregated_summary",
             ".sketch",
+            ".native_histogram",
         ];
 
         let validpaths_set = [

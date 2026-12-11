@@ -1,17 +1,26 @@
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, net::ToSocketAddrs, ops::Range, time::Duration};
 
+use futures::StreamExt as _;
+use prost::Message as _;
 use serde_json::Value;
+use vector_lib::prometheus::parser::proto;
 
 use super::tests::*;
 use crate::{
-    config::{SinkConfig, SinkContext},
-    event::{Event, metric::MetricValue},
+    SourceSender,
+    config::{SinkConfig as _, SinkContext, SourceConfig as _, SourceContext},
+    event::{Event, EventStatus, metric::MetricValue},
     sinks::{
         influxdb::test_util::{cleanup_v1, format_timestamp, onboarding_v1, query_v1},
         prometheus::remote_write::config::RemoteWriteConfig,
-        util::HttpEndpoint,
+        util::{HttpEndpoint, test::build_test_server},
     },
-    test_util::components::{HTTP_SINK_TAGS, assert_sink_compliance},
+    sources::prometheus::PrometheusRemoteWriteConfig,
+    test_util::{
+        self,
+        components::{HTTP_SINK_TAGS, assert_sink_compliance},
+        wait_for_tcp,
+    },
     tls::{self, TlsConfig},
 };
 
@@ -111,4 +120,208 @@ fn create_events(name_range: Range<i32>, value: impl Fn(f64) -> f64) -> Vec<Even
     name_range
         .map(move |num| create_event(format!("metric_{num}"), value(f64::from(num))))
         .collect()
+}
+
+/// Exercise a real Prometheus sender and receiver, including the source HTTP decoder and
+/// the sink batcher. Capture the sender's request first so the test proves mixed formats and
+/// multiple timestamps actually occur together on the wire.
+#[tokio::test]
+async fn native_histogram_prometheus_pass_through() {
+    let client = reqwest::Client::new();
+    let timestamp = (chrono::Utc::now().timestamp() - 10) * 1000;
+    let mut input = mixed_histogram_request(timestamp, false);
+    for series in &mut input.timeseries {
+        series.labels.push(proto::Label {
+            name: "test_run".into(),
+            value: timestamp.to_string(),
+        });
+    }
+    let body = capture_prometheus_native_request(&client, &input).await;
+    forward_native_request(&client, body).await;
+    assert_prometheus_histogram_samples(&client, &input, timestamp).await;
+}
+
+async fn capture_prometheus_native_request(
+    client: &reqwest::Client,
+    input: &proto::WriteRequest,
+) -> bytes::Bytes {
+    let address = std::env::var("NATIVE_HISTOGRAM_RECEIVE_ADDRESS")
+        .unwrap_or_else(|_| "127.0.0.1:9103".into())
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .unwrap();
+    let (mut requests, trigger, server) = build_test_server(address);
+    let capture = tokio::spawn(server);
+    wait_for_tcp(address).await;
+
+    let body = snap::raw::Encoder::new()
+        .compress_vec(&input.encode_to_vec())
+        .unwrap();
+    client
+        .post(format!("{}/api/v1/write", native_prometheus_url("sender")))
+        .header("Content-Type", "application/x-protobuf")
+        .header("Content-Encoding", "snappy")
+        .header("X-Prometheus-Remote-Write-Version", "0.1.0")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let body = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (_, body) = requests.next().await.unwrap();
+            let decoded = snap::raw::Decoder::new().decompress_vec(&body).unwrap();
+            let request = proto::WriteRequest::decode(decoded.as_slice()).unwrap();
+            // Metadata-only requests can arrive separately.
+            if request.timeseries.is_empty() {
+                continue;
+            }
+            // Prometheus may emit one TimeSeries entry per timestamp rather than group
+            // points with the same labels into one entry. Require both timestamps for
+            // every series within this single request, regardless of that layout.
+            for expected in &input.timeseries {
+                let matching = || {
+                    request
+                        .timeseries
+                        .iter()
+                        .filter(|ts| ts.labels == expected.labels)
+                };
+                assert_eq!(
+                    matching().map(|ts| ts.samples.len()).sum::<usize>(),
+                    expected.samples.len(),
+                    "{request:?}"
+                );
+                assert_eq!(
+                    matching().map(|ts| ts.histograms.len()).sum::<usize>(),
+                    expected.histograms.len(),
+                    "{request:?}"
+                );
+            }
+            break body;
+        }
+    })
+    .await
+    .expect("Prometheus did not send the mixed request");
+    drop(trigger);
+    capture.await.unwrap().unwrap();
+
+    body
+}
+
+async fn forward_native_request(client: &reqwest::Client, body: bytes::Bytes) {
+    let (_guard, source_address) = test_util::addr::next_addr();
+    let (tx, mut events) = SourceSender::new_test_finalize(EventStatus::Delivered);
+    let source: PrometheusRemoteWriteConfig =
+        serde_yaml::from_str(&format!("address: {source_address}")).unwrap();
+    let source = tokio::spawn(
+        source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap(),
+    );
+    wait_for_tcp(source_address).await;
+    client
+        .post(format!("http://{source_address}/"))
+        .header("Content-Type", "application/x-protobuf")
+        .header("Content-Encoding", "snappy")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // The HTTP source sends all events before completing its response.
+    let events = test_util::collect_ready(&mut events);
+    assert_ne!(events.len(), 0);
+    source.abort();
+
+    let sink: RemoteWriteConfig = serde_yaml::from_str(&format!(
+        "endpoint: {}/api/v1/write\nbatch:\n  aggregate: false",
+        native_prometheus_url("receiver"),
+    ))
+    .unwrap();
+    let (sink, _) = sink.build(SinkContext::default()).await.unwrap();
+    sink.run_events(events).await.unwrap();
+}
+
+async fn assert_prometheus_histogram_samples(
+    client: &reqwest::Client,
+    input: &proto::WriteRequest,
+    timestamp: i64,
+) {
+    for name in [
+        "pass_through_latency",
+        "pass_through_latency_bucket",
+        "pass_through_latency_sum",
+        "pass_through_latency_count",
+    ] {
+        let response: Value = client
+            .get(format!(
+                "{}/api/v1/query",
+                native_prometheus_url("receiver")
+            ))
+            .query(&[("query", format!(r#"{name}{{test_run="{timestamp}"}}[5m]"#))])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["status"], "success");
+        let series = response["data"]["result"].as_array().unwrap();
+        assert_eq!(series.len(), if name.ends_with("_bucket") { 2 } else { 1 });
+        for series in series {
+            let points = series[if name == "pass_through_latency" {
+                "histograms"
+            } else {
+                "values"
+            }]
+            .as_array()
+            .unwrap();
+            assert_eq!(
+                points.len(),
+                2,
+                "both timestamps must reach Prometheus: {series}"
+            );
+            for (i, point) in points.iter().enumerate() {
+                assert_eq!(
+                    point[0].as_f64().unwrap(),
+                    f64::from(u32::try_from(timestamp / 1000).unwrap())
+                        + f64::from(u32::try_from(i).unwrap())
+                );
+            }
+            if name == "pass_through_latency" {
+                assert_eq!(points[0][1]["count"], "6");
+                assert_eq!(points[1][1]["count"], "7");
+                assert_eq!(points[0][1]["sum"], "9");
+                assert_eq!(points[1][1]["sum"], "10");
+            } else {
+                let expected = input
+                    .timeseries
+                    .iter()
+                    .find(|ts| {
+                        ts.labels
+                            .iter()
+                            .all(|label| series["metric"][&label.name] == label.value)
+                    })
+                    .unwrap();
+                for (actual, expected) in points.iter().zip(&expected.samples) {
+                    assert_eq!(
+                        actual[1].as_str().unwrap().parse::<f64>().unwrap(),
+                        expected.value
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn native_prometheus_url(role: &str) -> String {
+    std::env::var(format!("NATIVE_HISTOGRAM_{}_URL", role.to_uppercase()))
+        .unwrap_or_else(|_| format!("http://prometheus-native-{role}:9090"))
 }

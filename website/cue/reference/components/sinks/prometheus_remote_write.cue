@@ -92,6 +92,21 @@ components: sinks: prometheus_remote_write: {
 	}
 
 	how_it_works: {
+		native_histograms: {
+			title: "Native histogram pass-through"
+			body: """
+				Vector supports Remote Write v1 native histograms with exponential schemas
+				from -4 through 8, including integer and floating-point bucket counts.
+				Configure the `prometheus_remote_write` sink with `batch.aggregate: false`
+				to retain multiple timestamps for the same series. The default aggregation
+				keeps only one absolute sample per series in a batch.
+
+				Connect the Remote Write source directly to the Remote Write sink for
+				pass-through. Native histogram merging, subtraction, conversion to other
+				sink formats, Lua support, custom bucket schemas, and Remote Write v2 are
+				not included. Unsupported custom schemas are rejected by the source.
+				"""
+		}
 		duplicate_tag_names: {
 			title: "Duplicate tag names"
 			body: """
