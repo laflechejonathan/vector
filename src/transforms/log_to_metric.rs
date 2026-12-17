@@ -147,7 +147,7 @@ pub enum MetricTypeConfig {
     /// A histogram.
     Histogram,
 
-    /// A cumulative exponential histogram emitted as an absolute native histogram.
+    /// A cumulative histogram in Prometheus native histogram representation, emitted as an absolute metric.
     NativeHistogram,
 
     /// A gauge.
@@ -1107,10 +1107,10 @@ metrics:
             r#"{
             "metricName": "request_duration",
             "histogram": {
-                "sum": 20.0, "scale": 4,
-                "positive": {"offset": 53, "bucketCounts": [2]}
+                "sum": 20.0, "schema": 4, "count": 2,
+                "positive_spans": [{"offset": 54, "length": 1}],
+                "positive_deltas": [2]
             },
-            "values": {"count": 999},
             "tags": {"service": "api", "instance": "a"}
         }"#,
         );
@@ -1170,7 +1170,7 @@ metrics:
         let event = create_log_event(
             r#"{
             "metricName": "requests",
-            "histogram": {"sum": 0, "scale": 9}
+            "histogram": {"sum": 0, "schema": 9, "count": 0}
         }"#,
         );
         assert!(do_transform(config, event).await.is_none());

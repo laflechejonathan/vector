@@ -109,7 +109,7 @@ generated: components: transforms: log_to_metric: configuration: {
 					counter:          "A counter."
 					gauge:            "A gauge."
 					histogram:        "A histogram."
-					native_histogram: "A cumulative exponential histogram emitted as an absolute native histogram."
+					native_histogram: "A cumulative histogram in Prometheus native histogram representation, emitted as an absolute metric."
 					set:              "A set."
 					summary:          "A summary."
 				}

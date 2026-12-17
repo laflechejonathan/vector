@@ -328,30 +328,40 @@ components: transforms: log_to_metric: {
 				```json
 				{
 				  "sum": 20.0,
-				  "scale": 4,
-				  "zeroCount": 0,
-				  "zeroThreshold": 0.0,
-				  "positive": {"offset": 53, "bucketCounts": [2]}
+				  "schema": 4,
+				  "count": 7,
+				  "zero_count": 0,
+				  "zero_threshold": 0.0,
+				  "positive_spans": [{"offset": 54, "length": 3}],
+				  "positive_deltas": [2, -2, 5]
 				}
 				```
 
-				`sum` is a required finite number and may be negative. `scale` is a required
-				integer from -4 through 8, defining the bucket base as `2^(2^(-scale))`.
-				`zeroCount` defaults to 0 and `zeroThreshold` to 0.0 when absent or null.
-				The threshold must be finite and nonnegative.
+				This producer-independent representation uses Prometheus bucket indices and integer
+				count encoding. `sum` is a required finite number and may be negative. `schema`
+				is a required integer from -4 through 8; the bucket base is `2^(2^(-schema))`.
+				Bucket index `i` covers magnitudes `(base^(i-1), base^i]` on either side of zero.
 
-				`positive` and `negative` are optional objects; absent or null sides are empty.
-				Each supplied side requires an integer `offset` and an array `bucketCounts`.
-				Array position `j` describes magnitudes `(base^(offset+j), base^(offset+j+1)]`.
-				An empty array is allowed, and interior zero buckets are retained. Counts,
-				including `zeroCount`, must be integers from 0 through 9007199254740991
-				(`2^53 - 1`). Offset and shifted bucket indices must fit signed 32-bit integers;
-				the derived total count must fit an unsigned 64-bit integer.
+				`count` is the required total number of observations. It must equal `zero_count`
+				plus all decoded positive and negative bucket counts. Counts must be nonnegative
+				integers representable as signed 64-bit integers. `zero_count` defaults to 0 and
+				`zero_threshold` to 0.0 when absent or null. The threshold must be finite and
+				nonnegative; observations in `[-zero_threshold, zero_threshold]` belong to the zero bucket.
 
-				Vector derives the total from `zeroCount` and both bucket arrays. No `count`
-				field or enclosing count is needed. Unknown object fields are ignored.
-				Invalid fields, unsupported scales, and arithmetic overflow reject the input log
-				through the transform's existing error reporting.
+				`positive_spans` and `negative_spans` are arrays of objects with integer `offset`
+				and `length` fields. The first offset is relative to index zero; subsequent offsets
+				are nonnegative gaps after the preceding span. Lengths must be positive unsigned
+				32-bit integers; offsets and all bucket indices must fit signed 32-bit integers.
+
+				`positive_deltas` and `negative_deltas` contain signed 64-bit integers. The first
+				delta is the first bucket's count. Each subsequent delta is the difference from
+				the previous bucket count, including across spans. The arrays must contain exactly
+				as many entries as their spans describe. For example, `[2, -2, 5]` represents counts
+				`[2, 0, 5]`. Interior zero buckets are preserved. Absent or null arrays are empty.
+
+				Unknown object fields are ignored. Invalid fields, unsupported schemas, inconsistent
+				counts, and arithmetic overflow reject the input log through the transform's existing
+				error reporting. Use a `remap` transform to adapt other producer formats to this shape.
 
 				Configure the transform using the existing name and tag templates:
 
@@ -367,9 +377,8 @@ components: transforms: log_to_metric: {
 				```
 
 				The output is an absolute native histogram with integer counts and an unknown
-				reset hint, allowing the receiver to detect resets. Bucket indices are shifted
-				by one for Prometheus and counts are encoded as signed deltas without losing
-				bucket resolution. Inputs must be cumulative snapshots, not per-interval counts.
+				reset hint, allowing the receiver to detect resets. Spans and deltas are preserved
+				unchanged. Inputs must be cumulative snapshots, not per-interval counts.
 
 				Forward these metrics with the `prometheus_remote_write` sink. Set
 				`batch.aggregate: false` to forward every snapshot with its original timestamp;
