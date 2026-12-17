@@ -106,11 +106,12 @@ generated: components: transforms: log_to_metric: configuration: {
 				description: "The type of metric to create."
 				required:    true
 				type: string: enum: {
-					counter:   "A counter."
-					gauge:     "A gauge."
-					histogram: "A histogram."
-					set:       "A set."
-					summary:   "A summary."
+					counter:          "A counter."
+					gauge:            "A gauge."
+					histogram:        "A histogram."
+					native_histogram: "A cumulative exponential histogram emitted as an absolute native histogram."
+					set:              "A set."
+					summary:          "A summary."
 				}
 			}
 		}

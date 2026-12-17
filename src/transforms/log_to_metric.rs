@@ -37,6 +37,8 @@ use crate::{
     },
 };
 
+mod native_histogram;
+
 const ORIGIN_SERVICE_VALUE: u32 = 3;
 
 /// Configuration for the `log_to_metric` transform.
@@ -144,6 +146,9 @@ pub enum MetricTypeConfig {
 
     /// A histogram.
     Histogram,
+
+    /// A cumulative exponential histogram emitted as an absolute native histogram.
+    NativeHistogram,
 
     /// A gauge.
     Gauge,
@@ -447,6 +452,18 @@ fn to_metric_with_config(config: &MetricConfig, event: &Event) -> Result<Metric,
                     samples: vector_lib::samples![value => 1],
                     statistic: StatisticKind::Histogram,
                 },
+            )
+        }
+        MetricTypeConfig::NativeHistogram => {
+            let histogram = native_histogram::convert(value).ok_or_else(|| {
+                TransformError::MetricValueError {
+                    path: field.to_string(),
+                    path_value: value.to_string_lossy().into_owned(),
+                }
+            })?;
+            (
+                MetricKind::Absolute,
+                MetricValue::NativeHistogram(Box::new(histogram)),
             )
         }
         MetricTypeConfig::Summary => {
@@ -904,6 +921,12 @@ impl FunctionTransform for LogToMetric {
                     }
                     Err(err) => {
                         match err {
+                            TransformError::MetricValueError { path, path_value } => {
+                                emit(MetricMetadataInvalidFieldValueError {
+                                    field: path.as_ref(),
+                                    field_value: path_value.as_ref(),
+                                });
+                            }
                             TransformError::PathNull { path } => {
                                 emit(LogToMetricFieldNullError {
                                     field: path.as_ref(),
@@ -961,7 +984,13 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
     use vector_lib::{
         config::ComponentKey,
-        event::{EventMetadata, ObjectMap},
+        event::{
+            EventMetadata, ObjectMap,
+            metric::{
+                NativeHistogram, NativeHistogramBuckets, NativeHistogramCount,
+                NativeHistogramResetHint, NativeHistogramSpan,
+            },
+        },
         metric_tags,
     };
 
@@ -1059,6 +1088,92 @@ mod tests {
             results
         }))
         .await
+    }
+
+    #[tokio::test]
+    async fn transform_native_histogram() {
+        let config = parse_yaml_config(
+            r#"
+metrics:
+  - type: native_histogram
+    field: histogram
+    name: "{{ metricName }}"
+    namespace: "{{ namespace }}"
+    tags:
+      "*": "{{ tags }}"
+"#,
+        );
+        let mut event = create_log_event(
+            r#"{
+            "metricName": "request_duration",
+            "histogram": {
+                "sum": 20.0, "scale": 4,
+                "positive": {"offset": 53, "bucketCounts": [2]}
+            },
+            "values": {"count": 999},
+            "tags": {"service": "api", "instance": "a"}
+        }"#,
+        );
+        event.metadata_mut().set_datadog_metric_unit("millisecond");
+        let mut metadata =
+            event
+                .metadata()
+                .clone()
+                .with_origin_metadata(DatadogMetricOriginMetadata::new(
+                    None,
+                    None,
+                    Some(ORIGIN_SERVICE_VALUE),
+                ));
+        metadata.set_schema_definition(&Arc::new(Definition::any()));
+        metadata.clear_datadog_metric_unit();
+        let metric = do_transform(config, event).await.unwrap().into_metric();
+        assert_eq!(
+            metric,
+            Metric::new_with_metadata(
+                "request_duration",
+                MetricKind::Absolute,
+                MetricValue::NativeHistogram(Box::new(NativeHistogram {
+                    count: NativeHistogramCount::Integer(2),
+                    sum: 20.0,
+                    schema: 4,
+                    zero_threshold: 0.0,
+                    zero_count: NativeHistogramCount::Integer(0),
+                    positive_spans: vec![NativeHistogramSpan {
+                        offset: 54,
+                        length: 1
+                    }],
+                    positive_buckets: NativeHistogramBuckets::IntegerDeltas(vec![2]),
+                    negative_spans: vec![],
+                    negative_buckets: NativeHistogramBuckets::IntegerDeltas(vec![]),
+                    reset_hint: NativeHistogramResetHint::Unknown,
+                })),
+                metadata,
+            )
+            .with_namespace(Some(TEST_NAMESPACE))
+            .with_tags(Some(metric_tags!("service" => "api", "instance" => "a")))
+            .with_timestamp(Some(ts()))
+        );
+        assert_eq!(metric.metadata().datadog_metric_unit(), None);
+    }
+
+    #[tokio::test]
+    async fn invalid_native_histogram_drops_the_log() {
+        let config = parse_yaml_config(
+            r"
+metrics:
+  - type: counter
+    field: metricName
+  - type: native_histogram
+    field: histogram
+",
+        );
+        let event = create_log_event(
+            r#"{
+            "metricName": "requests",
+            "histogram": {"sum": 0, "scale": 9}
+        }"#,
+        );
+        assert!(do_transform(config, event).await.is_none());
     }
 
     #[tokio::test]

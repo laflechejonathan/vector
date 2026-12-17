@@ -319,6 +319,64 @@ components: transforms: log_to_metric: {
 	]
 
 	how_it_works: {
+		native_histograms: {
+			title: "Cumulative exponential histograms"
+			body: """
+				Use `type: native_histogram` when the selected log field contains a cumulative
+				exponential histogram snapshot. All fields must describe the same snapshot:
+
+				```json
+				{
+				  "sum": 20.0,
+				  "scale": 4,
+				  "zeroCount": 0,
+				  "zeroThreshold": 0.0,
+				  "positive": {"offset": 53, "bucketCounts": [2]}
+				}
+				```
+
+				`sum` is a required finite number and may be negative. `scale` is a required
+				integer from -4 through 8, defining the bucket base as `2^(2^(-scale))`.
+				`zeroCount` defaults to 0 and `zeroThreshold` to 0.0 when absent or null.
+				The threshold must be finite and nonnegative.
+
+				`positive` and `negative` are optional objects; absent or null sides are empty.
+				Each supplied side requires an integer `offset` and an array `bucketCounts`.
+				Array position `j` describes magnitudes `(base^(offset+j), base^(offset+j+1)]`.
+				An empty array is allowed, and interior zero buckets are retained. Counts,
+				including `zeroCount`, must be integers from 0 through 9007199254740991
+				(`2^53 - 1`). Offset and shifted bucket indices must fit signed 32-bit integers;
+				the derived total count must fit an unsigned 64-bit integer.
+
+				Vector derives the total from `zeroCount` and both bucket arrays. No `count`
+				field or enclosing count is needed. Unknown object fields are ignored.
+				Invalid fields, unsupported scales, and arithmetic overflow reject the input log
+				through the transform's existing error reporting.
+
+				Configure the transform using the existing name and tag templates:
+
+				```yaml
+				type: log_to_metric
+				inputs: [prepare]
+				metrics:
+				  - type: native_histogram
+				    field: histogram
+				    name: "{{ metricName }}"
+				    tags:
+				      "*": "{{ tags }}"
+				```
+
+				The output is an absolute native histogram with integer counts and an unknown
+				reset hint, allowing the receiver to detect resets. Bucket indices are shifted
+				by one for Prometheus and counts are encoded as signed deltas without losing
+				bucket resolution. Inputs must be cumulative snapshots, not per-interval counts.
+
+				Forward these metrics with the `prometheus_remote_write` sink. Set
+				`batch.aggregate: false` to forward every snapshot with its original timestamp;
+				the default aggregation retains only one absolute observation per series in a batch.
+				"""
+		}
+
 		multiple_metrics: {
 			title: "Multiple Metrics"
 			body: """
